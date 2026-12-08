@@ -1,5 +1,5 @@
 /* ============================================================================
-   ELECTGPL — MeshModemSA v3.9  (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + spectrum analyzer + diagnostics)
+   ELECTGPL — MeshModemSA v3.10  (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + spectrum analyzer + diagnostics)
    LoRa node compatible with the Meshtastic® network, with rebroadcasting (hops),
    web chat, AT commands and a LoRa spectrum analyzer on the same web server
    ----------------------------------------------------------------------------
@@ -107,6 +107,11 @@
          another node rebroadcasts first. This is the default.
      2 = router (ROUTER): always rebroadcasts, with priority. Only for a well
          placed node (height, good antenna).
+     3 = router late (ROUTER_LATE): waits like a client, but if another node
+         rebroadcasts first it does not cancel: it moves its copy to the end of the
+         clients' window (2*CWmax*slot + 2^CW*slot) and sends it anyway. It never
+         competes with the others, but nodes that only hear this one still get the
+         packet. For a bridge node that covers a hole.
      Rebroadcasts any packet with a valid CRC and hop_limit > 0, even if it cannot
      decrypt it (other channels, other nodes' DMs), like the firmware's ALL mode.
 
@@ -131,7 +136,7 @@
                              EU_868 869.4,869.65 / BR_902 902,907.5)
      AT+FREQ=926.125         Manual frequency in MHz; AT+FREQ=0 = automatic slot
      AT+HOP=3                Max hops for packets originated by this node (0..7)
-     AT+RELAY=1              Rebroadcast: 0 mute, 1 client, 2 router
+     AT+RELAY=1              Rebroadcast: 0 mute, 1 client, 2 router, 3 router late
      AT+PWR=20               TX power in dBm (-9..22)
      AT+SEND=text            Text broadcast on the primary channel (<=232 bytes)
      AT+NI                   Sends NodeInfo
@@ -199,11 +204,12 @@
 #define HOP_LIMIT   3
 #define TX_DBM      22                 // SX1262 maximum, as a typical Meshtastic node
 #define RETRY_DEF   2                  // retries of own texts without echo (official: 3 attempts)
-#define RELAY_MODE  1                  // 0 mute, 1 client, 2 router
+#define RELAY_MODE  1                  // 0 mute, 1 client, 2 router, 3 router late
 #define HOSTNAME    "meshmodem"        // http://meshmodem.local
 #define TZ_STR      "<-03>3"           // Argentina, UTC-3 without daylight saving time
 #define PORTAL_HOLD_MS 5000            // BOOT held this long = WiFi portal
 #define AP_PASS     "meshmodem"        // WPA2 password of the own network (>= 8 characters)
+#define AP_CHANNEL  1                  // 2.4 GHz channel of the own network and the portal
 #define STA_TIMEOUT_MS 20000           // AUTO: time to join the home network before bringing up the own network
 #define BLE_ENABLE  1                  // Bluetooth on by default
 #define BLE_PIN     123456             // BLE pairing PIN (0 = no PIN, anyone can write)
@@ -262,7 +268,7 @@ const char HELP[] =
   "AT+BAND=f0,f1         region band in MHz (ANZ 915,928 / US 902,928)\r\n"
   "AT+FREQ=MHz|0         manual frequency / 0 = automatic slot\r\n"
   "AT+HOP=0..7           max hops\r\n"
-  "AT+RELAY=0|1|2        rebroadcast: mute / client / router\r\n"
+  "AT+RELAY=0|1|2|3      rebroadcast: mute / client / router / router late\r\n"
   "AT+PWR=-9..22         TX power in dBm\r\n"
   "AT+SEND=text          text broadcast\r\n"
   "AT+NI  AT+NODES       send NodeInfo / heard nodes\r\n"
@@ -296,9 +302,9 @@ uint64_t seen[32]; uint8_t seenIdx; bool rawMode;                  // duplicates
 float slotMs;                                                        // contention slot (ms)
 
 // Rebroadcast queue: raw packets waiting for their turn
-struct Pend { bool used; uint32_t from, id, due; uint8_t len, buf[255]; };
+struct Pend { bool used, late; uint32_t from, id, due; uint8_t cw, len, buf[255]; };   // late: already deferred
 Pend pend[6];
-uint32_t stRelayed, stCanceled, stDropped;                           // rebroadcast statistics
+uint32_t stRelayed, stCanceled, stDropped, stDeferred;               // rebroadcast statistics
 uint8_t retryMax = RETRY_DEF;                                        // AT+RETRY (NVS "retry")
 
 // Diagnostics (AT+DIAG): counters since boot or since AT+DIAG=0
@@ -309,7 +315,7 @@ struct Diag {
   uint32_t nfN, nf[256];                                             // GetRssiInst histogram, index = -2*dBm
 } dg;
 uint32_t cuBin[6], cuLast, txBin[60], txLast;                        // airtime: 6 x 10 s, 60 x 60 s
-const char* RELAY_NAME[] = {"MUTE", "CLIENT", "ROUTER"};
+const char* RELAY_NAME[] = {"MUTE", "CLIENT", "ROUTER", "ROUTER_LATE"};
 
 // Spectrum analyzer: while specOn is set, the radio does not belong to the mesh
 bool specOn = false;                                                 // analyzer mode active
@@ -757,7 +763,7 @@ bool sendNodeInfoReq(bool want) {                                   // protobuf 
   auto str = [&](uint8_t tag, const char* s) { u[n++] = tag; u[n++] = strlen(s); memcpy(u + n, s, strlen(s)); n += strlen(s); };
   str(0x0A, id.c_str()); str(0x12, cfg.ln); str(0x1A, cfg.sn);      // id, long_name, short_name
   u[n++] = 0x28; u[n++] = 0xFF; u[n++] = 0x01;                      // hw_model = PRIVATE_HW (255)
-  const uint8_t ROLE[] = {1, 0, 2};                                  // CLIENT_MUTE, CLIENT, ROUTER
+  const uint8_t ROLE[] = {1, 0, 2, 11};                              // CLIENT_MUTE, CLIENT, ROUTER, ROUTER_LATE
   if (ROLE[cfg.relay]) { u[n++] = 0x38; u[n++] = ROLE[cfg.relay]; }  // role (field 7; CLIENT = 0 is omitted)
   u[n++] = 0x48; u[n++] = 0x01;                                      // is_unmessagable = true: no DMs
   return sendData(PORT_NODEINFO, u, n, want);
@@ -770,6 +776,8 @@ bool sendNodeInfo() { return sendNodeInfoReq(false); }
 //   CW = map(SNR, -20..10 dB, 3..8)
 //   client: 2*CWmax*slot + random(0, 2^CW)*slot   (low SNR = short wait)
 //   router: random(0, 2*CW)*slot                  (always ahead of the clients)
+//   router late: like a client; on a duplicate, FloodingRouter::perhapsCancelDupe() does not
+//   cancel it but clampToLateRebroadcastWindow(): due = now + getTxDelayMsecWeightedWorst()
 void scheduleRelay(const uint8_t* p, size_t n, float snr, uint32_t from, uint32_t id) {
   Pend* q = nullptr;
   for (auto& x : pend) if (!x.used) { q = &x; break; }
@@ -781,12 +789,18 @@ void scheduleRelay(const uint8_t* p, size_t n, float snr, uint32_t from, uint32_
   long cw = constrain(map((long)snr, -20, 10, 3, 8), 3, 9);
   uint32_t d = cfg.relay == 2 ? random(0, 2 * cw) * slotMs
                               : 2 * 8 * slotMs + random(0, 1L << cw) * slotMs;
-  q->due = millis() + d; q->used = true;
+  q->due = millis() + d; q->used = true; q->late = false; q->cw = cw;
 }
 
 void cancelRelay(uint32_t from, uint32_t id) {                       // another node already rebroadcast it
-  if (cfg.relay != 1) return;                                        // the router does not cancel
-  for (auto& x : pend) if (x.used && x.from == from && x.id == id) { x.used = false; stCanceled++; }
+  for (auto& x : pend) {
+    if (!x.used || x.from != from || x.id != id) continue;
+    if (cfg.relay == 1) { x.used = false; stCanceled++; }            // client: cancels
+    else if (cfg.relay == 3 && !x.late) {                            // router late: to the end of the window, once
+      x.due = millis() + 2 * 8 * slotMs + (1UL << x.cw) * slotMs;
+      x.late = true; stDeferred++;
+    }                                                                // router: keeps its turn
+  }
 }
 
 void serviceRelay() {
@@ -889,10 +903,11 @@ void saveCfg() { nvs.putBytes("cfg", &cfg, sizeof(cfg)); }
 
 void startPortal() {
   portal = true; wifiUp = false;
+  WiFi.setAutoReconnect(false);                                      // see startAP()
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP_STA);                                            // STA active to scan networks
   char ap[24]; snprintf(ap, sizeof(ap), "MeshModem-%04X", (unsigned)(cfg.node & 0xFFFF));
-  WiFi.softAP(ap);
+  WiFi.softAP(ap, nullptr, AP_CHANNEL);
   dns.start(53, "*", WiFi.softAPIP());                               // every name resolves to the portal
   server.close(); server.begin();
   io.printf("+WIFI:PORTAL,%s,%s\r\n", ap, WiFi.softAPIP().toString().c_str());
@@ -902,10 +917,14 @@ void startPortal() {
 // Own network with the chat (not the portal): to use the modem without the home network
 void startAP() {
   portal = false; apMode = true; wifiUp = false; dns.stop();
+  // The STA must stop hunting the home network: with auto-reconnect on, every NO_AP_FOUND
+  // starts a new connection attempt that scans all channels, and the AP (same radio) is
+  // dragged along with it, so phones barely see its beacons.
+  WiFi.setAutoReconnect(false);
   WiFi.disconnect(true);
   WiFi.mode(WIFI_AP_STA);                                            // STA free to scan from /setup
   char ap[24]; snprintf(ap, sizeof(ap), "MeshModem-%04X", (unsigned)(cfg.node & 0xFFFF));
-  WiFi.softAP(ap, apPass.length() >= 8 ? apPass.c_str() : nullptr);
+  WiFi.softAP(ap, apPass.length() >= 8 ? apPass.c_str() : nullptr, AP_CHANNEL);
   MDNS.end(); MDNS.begin(HOSTNAME); MDNS.addService("http", "tcp", 80);
   server.close(); server.begin();
   io.printf("+WIFI:AP,%s,http://%s/ (password %s)\r\n", ap, WiFi.softAPIP().toString().c_str(),
@@ -1313,8 +1332,8 @@ void info() {
             cfg.fov > 0 ? "MANUAL" : "AUTO", (unsigned)slot + 1, (unsigned)nCh);
   io.printf("+HOP:%u\r\n+PWR:%d\r\n+RETRY:%u\r\n+RAW:%d\r\n", cfg.hop, cfg.pwr, retryMax, rawMode);
   battStatus();
-  io.printf("+RELAY:%s,RELAYED=%lu,CANCELED=%lu,DROPPED=%lu,SLOT=%.1fms\r\n", RELAY_NAME[cfg.relay],
-            (unsigned long)stRelayed, (unsigned long)stCanceled, (unsigned long)stDropped, slotMs);
+  io.printf("+RELAY:%s,RELAYED=%lu,CANCELED=%lu,DEFERRED=%lu,DROPPED=%lu,SLOT=%.1fms\r\n", RELAY_NAME[cfg.relay],
+            (unsigned long)stRelayed, (unsigned long)stCanceled, (unsigned long)stDeferred, (unsigned long)stDropped, slotMs);
   io.printf("+BOOT:%s,UPTIME=%lus\r\n", resetReason(), (unsigned long)(millis() / 1000));
   if (fsOk) io.printf("+LOG:%u bytes used of %u\r\n", (unsigned)LittleFS.usedBytes(), (unsigned)LittleFS.totalBytes());
   else io.print("+LOG:NO_FLASH\r\n");
@@ -1431,7 +1450,7 @@ void at(String s) {
   else if (u == "AT+BATT?" || u == "AT+BATT") battStatus();
   else if (u.startsWith("AT+LED=")) { ok = a == "0" || a == "1"; if (ok) ledsOn = a == "1"; }
   else if (u.startsWith("AT+RELAY=")) {
-    int r = a.toInt(); ok = isDigit(a[0]) && r <= 2;
+    int r = a.toInt(); ok = a.length() == 1 && isDigit(a[0]) && r <= 3;
     if (ok) { cfg.relay = r; if (!r) for (auto& x : pend) x.used = false; sendNodeInfo(); }   // announces the role
   }
   else if (u == "AT+SAVE") { saveCfg(); sysEv("Configuration saved to flash"); }
@@ -1606,7 +1625,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
 <option value="custom">Other band</option></select></label>
 <div class="row2" id="r-band" hidden><label>Start [MHz]<input id="c-f0" type="number" step="0.001"></label><label>Stop [MHz]<input id="c-f1" type="number" step="0.001"></label></div>
 <label>Manual frequency [MHz], 0 = automatic<input id="c-fov" type="number" step="0.0001" min="0"></label>
-<label>Rebroadcast<select id="c-relay"><option value="0">Mute (does not relay)</option><option value="1">Client (default)</option><option value="2">Router (always relays)</option></select></label>
+<label>Rebroadcast<select id="c-relay"><option value="0">Mute (does not relay)</option><option value="1">Client (default)</option><option value="2">Router (always relays)</option><option value="3">Router late (relays last, never cancels)</option></select></label>
 <div class="row2"><label>Hops (0 to 7)<input id="c-hop" type="number" min="0" max="7"></label><label>Power [dBm]<input id="c-pwr" type="number" min="-9" max="22"></label></div>
 <div class="btns"><button type="submit">Apply</button><button type="button" class="sec" id="b-save">Save to flash</button><button type="button" class="sec" id="b-ni">Send NodeInfo</button></div>
 <p class="hint">"Apply" changes the configuration immediately. To keep it after a reboot, use "Save to flash".</p>
@@ -1652,7 +1671,7 @@ function ago(s){return s<60?s+' s ago':s<3600?Math.round(s/60)+' min ago':Math.r
 async function loadInfo(fill){try{info=await(await fetch('/api/info',{cache:'no-store'})).json()}catch(e){return}
 myId=info.node;$('p-me').innerHTML='<b></b> '+info.node;$('p-me').firstChild.textContent=info.sn;
 $('p-rf').innerHTML='<b>'+info.pname+'</b> '+info.freq.toFixed(3)+' MHz, '+info.hop+' hops';
-$('p-rly').innerHTML='<b>'+['Mute','Client','Router'][info.relay]+'</b> '+info.rly+' relayed, '+info.rlc+' canceled';
+$('p-rly').innerHTML='<b>'+['Mute','Client','Router','Router late'][info.relay]+'</b> '+info.rly+' relayed, '+(info.relay===3?info.rld+' deferred':info.rlc+' canceled');
 const pq=$('p-ble');pq.hidden=!info.ble;pq.innerHTML='<b>BLE</b> '+(info.ble===2?'connected':'waiting');
 const pb=$('p-bat');pb.hidden=!info.batt;
 if(info.batt){const s=Math.max(0,Math.min(100,info.soc)),col=s<15?'var(--bad)':s<40?'var(--warn)':'var(--acc)';
@@ -1965,7 +1984,7 @@ void hInfo() {                                                       // GET /api
              ",\"f1\":" + String(cfg.f1, 3) + ",\"fov\":" + String(cfg.fov, 4) + ",\"freq\":" + String(freq, 4) +
              ",\"slot\":" + String(slot + 1) + ",\"nch\":" + String(nCh) + ",\"hash\":" + String(chHash) +
              ",\"hop\":" + String(cfg.hop) + ",\"pwr\":" + String(cfg.pwr) + ",\"relay\":" + String(cfg.relay) +
-             ",\"rly\":" + String(stRelayed) + ",\"rlc\":" + String(stCanceled) + ",\"slotms\":" + String(slotMs, 1) +
+             ",\"rly\":" + String(stRelayed) + ",\"rlc\":" + String(stCanceled) + ",\"rld\":" + String(stDeferred) + ",\"slotms\":" + String(slotMs, 1) +
              ",\"ssid\":" + jStr(apMode ? ("own network " + WiFi.softAPSSID()).c_str() : wSsid.c_str()) +
              ",\"ip\":\"" + (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString() +
              "\",\"wrssi\":" + String(wifiUp ? WiFi.RSSI() : 0) + ",\"up\":" + String(millis() / 1000) +
@@ -2086,6 +2105,7 @@ void setup() {
   nvs.begin("mmweb", false);
   Cfg c;
   if (nvs.getBytes("cfg", &c, sizeof(c)) == sizeof(c) && c.magic == DEF.magic) cfg = c;
+  if (cfg.relay > 3) cfg.relay = RELAY_MODE;
   wSsid = nvs.getString("ssid", ""); wPass = nvs.getString("pass", "");
   wifiMode = nvs.getUChar("wmode", 0); if (wifiMode > 2) wifiMode = 0;
   retryMax = nvs.getUChar("retry", RETRY_DEF); if (retryMax > 3) retryMax = RETRY_DEF;
@@ -2126,7 +2146,7 @@ void setup() {
   server.on("/setup", HTTP_GET, hSetup);
   server.onNotFound(hNotFound);
 
-  io.printf("\r\n+READY:MeshModemSA v3.9 (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + SA + diagnostics),RADIO=%d,BOOT=%s  (AT+HELP = commands)\r\n", e, resetReason());
+  io.printf("\r\n+READY:MeshModemSA v3.10 (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + SA + diagnostics),RADIO=%d,BOOT=%s  (AT+HELP = commands)\r\n", e, resetReason());
   bleOn = nvs.getUChar("ble", BLE_ENABLE); blePin = nvs.getULong("blepin", BLE_PIN);
   if (bleOn) bleInit();
   wifiStart();
