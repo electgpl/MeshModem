@@ -1,4 +1,4 @@
-# MeshModemSA — AT-command modem + LoRa spectrum analyzer
+# MeshModemSA — Meshtastic® AT-command modem + LoRa spectrum analyzer
 
 Firmware for the **ESP32 LoRa Zero** (ELECTGPL): a LoRa node compatible with the Meshtastic 2.x network that you drive with AT commands from a serial terminal, from a web browser over WiFi, or from your phone over Bluetooth LE. It also includes an SX1262 **spectrum analyzer** on the same embedded web server, to see how busy the LoRa band is at a given location.
 
@@ -13,7 +13,7 @@ Firmware for the **ESP32 LoRa Zero** (ELECTGPL): a LoRa node compatible with the
                                └─► /spec: spectrum analyzer (exclusive mode)
 ```
 
-- **Mesh:** default primary channel (public PSK `AQ==`), text broadcast and NodeInfo, rebroadcasting following the rules of the official firmware (managed flooding) in three modes: mute, client and router. Echoes of your own messages are detected as an implicit ACK ("relayed by N"), and texts without an echo are retried with the same packet ID, like the official firmware.
+- **Mesh:** default primary channel (public PSK `AQ==`), text broadcast and NodeInfo, rebroadcasting following the rules of the official firmware (managed flooding) in four modes: mute, client, router and router late. Echoes of your own messages are detected as an implicit ACK ("relayed by N"), and texts without an echo are retried with the same packet ID, like the official firmware.
 - **Link diagnostics:** `AT+DIAG` reports noise floor, channel utilization, CRC errors, SNR margin and echo rate without leaving the mesh; `AT+NI=1` asks nearby nodes to answer, to see who hears you.
 - **Interfaces:** USB serial, web over WiFi (home network or the modem's own network) and Bluetooth LE (Nordic UART Service). All of them share the same AT interpreter and see the same output.
 - **Message log:** messages are stored in flash (LittleFS) with date and time and survive reboots.
@@ -334,7 +334,7 @@ The NodeInfo it sends (at boot, every 3 hours, after `AT+NAME` / `AT+NODE` / `AT
 | `long_name` | 2 | `AT+NAME` long name |
 | `short_name` | 3 | `AT+NAME` short name |
 | `hw_model` | 5 | `PRIVATE_HW` (255) |
-| `role` | 7 | `CLIENT_MUTE` (1), `CLIENT` (0, omitted) or `ROUTER` (2), following `AT+RELAY` |
+| `role` | 7 | `CLIENT_MUTE` (1), `CLIENT` (0, omitted), `ROUTER` (2) or `ROUTER_LATE` (11), following `AT+RELAY` |
 | `is_unmessagable` | 9 | `true`: other apps will not offer direct messages to this node |
 
 On reception, packets whose channel hash matches are decrypted; text and NodeInfo are reported (`+RX`, `+NODE`) and other ports are ignored (shown as `+PKT` with `AT+RAW=1`). Code: `pbNext()`, `sendNodeInfo()`.
@@ -379,12 +379,35 @@ Following `NextHopRouter::perhapsRebroadcast()` and `RadioInterface::getTxDelayM
 
 - A received packet is queued for rebroadcast if it is not addressed to this node, `hop_limit > 0`, it was not seen before, and `next_hop` is 0 or this node. It does not need to be decrypted, so packets from other channels and other nodes' DMs are relayed too (like the official `ALL` rebroadcast mode).
 - Before relaying, `hop_limit` is decremented and `relay_node` is set to this node; `hop_start` and the payload are untouched.
-- **Delay:** contention window CW = map(SNR, −20..10 dB → 3..8) and slot time = CAD time + 7.6 ms. Client: `2 × 8 × slot + random(0, 2^CW) × slot`, so nodes with a weaker signal (further away) relay first. Router: `random(0, 2 × CW) × slot`, always ahead of the clients.
-- **Cancellation:** a client drops its pending rebroadcast if it hears another node relay the same packet first (duplicate `from` + `id`). A router never cancels.
+- **Delay:** contention window CW = map(SNR, −20..10 dB → 3..8) and slot time = CAD time + 7.6 ms. Client: `2 × 8 × slot + random(0, 2^CW) × slot`, so nodes with a weaker signal (further away) relay first. Router: `random(0, 2 × CW) × slot`, always ahead of the clients. Router late: same delay as a client.
+- **Cancellation** (`FloodingRouter::perhapsCancelDupe()`): a client drops its pending rebroadcast if it hears another node relay the same packet first (duplicate `from` + `id`). A router never cancels. A router late never cancels either: the first duplicate it hears moves its copy to the end of the clients' window, `now + 2 × 8 × slot + 2^CW × slot` (`clampToLateRebroadcastWindow()` with `getTxDelayMsecWeightedWorst()`), and it transmits then.
 - **Echo detection:** when a neighbor relays one of our own packets, the modem hears it again with the same `from` + `id` and a different `relay_node`. That is reported as `+ECO` ("relayed by N"). As in the official firmware, this echo is the only acknowledgment a broadcast gets: nodes never send routing ACKs for packets addressed to `^all`, even with `want_ack` set.
 - **Retries:** like `ReliableRouter` (3 attempts for a broadcast, `NUM_RELIABLE_RETX`), an own text without an echo is sent again after `getRetransmissionMsec()` = 2 × airtime + (2^CW + 2 × 8 + 2^5) × slot + 4.5 s, where CW follows the channel utilization (about 5.5 s on MediumFast). It is the **same frame with the same `id`**: nodes that already received it drop it as a duplicate, so nobody sees the message twice and those that already relayed it do not relay it again. The first echo cancels the remaining attempts. `AT+RETRY` sets the number of retries (0..3, default 2).
 
 Code: `scheduleRelay()`, `cancelRelay()`, `serviceRelay()`, `ownLoop()`.
+
+### Choosing a rebroadcast role
+
+Managed flooding saves airtime by letting a client stay silent when someone else already relayed the packet. The price is a hole in some topologies:
+
+```
+   A (origin)
+   ├──► B  relays first (lower SNR = shorter wait)
+   └──► C  hears B's relay, cancels its own copy  ──X──►  D (hears only C)
+```
+
+B and C both hear A. B relays first; C, as a client, hears that duplicate and cancels, so D, which only hears C, never gets the packet. The SNR-weighted delay makes this less likely (the node that adds the most new coverage tends to relay first), but it is a heuristic, not a guarantee.
+
+| `AT+RELAY` | Role | In the case above |
+|---|---|---|
+| `0` | Mute (`CLIENT_MUTE`) | Never relays. For a node that only sends and listens. |
+| `1` | Client (`CLIENT`, default) | C cancels: D is left out. Fine where coverage overlaps. |
+| `2` | Router (`ROUTER`) | C relays early and always. D is covered, but the node competes with every other relay and adds airtime to everything. Only for a well-placed node (height, good antenna). |
+| `3` | Router late (`ROUTER_LATE`) | C waits like a client; when it hears B it postpones its copy to the end of the window and sends it anyway. D is covered and C never steps on the other relays. **The right choice for a bridge node that covers a hole.** |
+
+`ATI` shows how often each case happens: `CANCELED` (client copies dropped because someone relayed first) and `DEFERRED` (router-late copies moved to the end of the window).
+
+Not implemented: `CLIENT_BASE`, which behaves as router late only for packets from or to favorite nodes (this modem keeps no favorites).
 
 ### What is not implemented
 
@@ -438,7 +461,7 @@ Changes take effect immediately. `AT+SAVE` stores the radio configuration in fla
 | `AT+BAND=915,928` | Band in MHz (ANZ 915,928 · US 902,928 · EU_868 869.4,869.65 · BR_902 902,907.5) |
 | `AT+FREQ=926.125` / `AT+FREQ=0` | Manual frequency / automatic slot |
 | `AT+HOP=3` | Max hops for packets originated by the node (0..7) |
-| `AT+RELAY=0\|1\|2` | Rebroadcast: mute / client (default) / router |
+| `AT+RELAY=0\|1\|2\|3` | Rebroadcast: mute / client (default) / router / router late (see [Choosing a rebroadcast role](#choosing-a-rebroadcast-role)) |
 | `AT+PWR=22` | TX power in dBm (−9..22, default 22) |
 | `AT+SEND=text` | Text broadcast on the primary channel (≤ 232 bytes) |
 | `AT+NI`, `AT+NODES` | Sends NodeInfo / list of heard nodes |
