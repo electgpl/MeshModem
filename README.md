@@ -1,4 +1,4 @@
-# MeshModemSA — AT-command modem + LoRa spectrum analyzer
+# MeshModemSA — Meshtastic® AT-command modem + LoRa spectrum analyzer
 
 Firmware for the **ESP32 LoRa Zero** (ELECTGPL): a LoRa node compatible with the Meshtastic 2.x network that you drive with AT commands from a serial terminal, from a web browser over WiFi, or from your phone over Bluetooth LE. It also includes an SX1262 **spectrum analyzer** on the same embedded web server, to see how busy the LoRa band is at a given location.
 
@@ -13,7 +13,7 @@ Firmware for the **ESP32 LoRa Zero** (ELECTGPL): a LoRa node compatible with the
                                └─► /spec: spectrum analyzer (exclusive mode)
 ```
 
-- **Mesh:** default primary channel (public PSK `AQ==`), text broadcast and NodeInfo, rebroadcasting following the rules of the official firmware (managed flooding) in four modes: mute, client, router and router late. Echoes of your own messages are detected as an implicit ACK ("relayed by N"), and texts without an echo are retried with the same packet ID, like the official firmware.
+- **Mesh:** default primary channel (public PSK `AQ==`) plus up to three secondary channels (groups) with their own name and key, text broadcast and NodeInfo, rebroadcasting following the rules of the official firmware (managed flooding) in four modes: mute, client, router and router late. Echoes of your own messages are detected as an implicit ACK ("relayed by N"), and texts without an echo are retried with the same packet ID, like the official firmware.
 - **Link diagnostics:** `AT+DIAG` reports noise floor, channel utilization, CRC errors, SNR margin and echo rate without leaving the mesh; `AT+NI=1` asks nearby nodes to answer, to see who hears you.
 - **Interfaces:** USB serial, web over WiFi (home network or the modem's own network) and Bluetooth LE (Nordic UART Service). All of them share the same AT interpreter and see the same output.
 - **Message log:** messages are stored in flash (LittleFS) with date and time and survive reboots.
@@ -308,11 +308,12 @@ Example, MediumFast on ANZ (915–928 MHz, BW 250 kHz): 52 slots, `djb2("MediumF
 
 `hop_start − hop_limit` gives the number of hops a received packet has travelled (the `hops` field of `+RX`). The channel hash for MediumFast with the default key is `0x1F` (`ATI` shows it as `HASH=1F`). Code: `sendData()`, `receive()`.
 
-### 4. Encryption: AES-128-CTR
+### 4. Encryption: AES-CTR (128 or 256 bits)
 
 - **Key:** the default channel key `AQ==` (one byte, `0x01`) expands to the well-known 16-byte key `d4f1bb3a20290759f0bcffabcf4e6901`.
 - **Counter block (nonce):** `id` as 64-bit little-endian (bytes 0–7, upper half zero), `from` as 32-bit little-endian (bytes 8–11), and a 32-bit block counter (bytes 12–15) incremented as a big-endian 128-bit integer, same as `mbedtls_aes_crypt_ctr`.
-- CTR is symmetric, so the same function encrypts and decrypts. The firmware has its own AES-128 implementation (FIPS-197), with no external crypto library.
+- **Secondary channels** can use a 16-byte (AES-128) or 32-byte (AES-256) key; the counter block is the same.
+- CTR is symmetric, so the same function encrypts and decrypts. The firmware has its own AES-128/256 implementation (FIPS-197, checked against the standard's test vectors), with no external crypto library.
 
 Code: `aesKeyExpand()`, `aesBlock()`, `ctr()`.
 
@@ -409,11 +410,37 @@ B and C both hear A. B relays first; C, as a client, hears that duplicate and ca
 
 Not implemented: `CLIENT_BASE`, which behaves as router late only for packets from or to favorite nodes (this modem keeps no favorites).
 
+### Secondary channels (groups)
+
+A Meshtastic node can have up to eight channels. Only the primary one sets the frequency: every secondary channel is sent **on the primary's slot**, and the only thing that changes is the name and the key, and therefore the hash byte of the header (`Channels::getKey()` and `hashFor()` in the official firmware). That is why the modem can join a group without leaving the public mesh.
+
+```
+AT+CH=1,electgpl,AQ==      the channel "electgpl" with the default key
++CH:1,electgpl,AQ==,HASH=02
+OK
+AT+SEND1=hello group       sends on that channel
+```
+
+| PSK (base64, as the app shows it) | Key used |
+|---|---|
+| `AQ==` | Default key (`d4f1…6901`) |
+| `Ag==` … `Cg==` | Default key with the last byte + (n − 1), as the app's "simple" keys |
+| `AA==` | No encryption |
+| 16 bytes (24 base64 characters) | Own AES-128 key |
+| 2 to 15 bytes | AES-128, padded with zeros (same convention as the official firmware) |
+| omitted (`AT+CH=1,name`) | The primary's key |
+| 32 bytes (44 base64 characters) | Own AES-256 key, as the app generates for a random PSK |
+| 17 to 31 bytes | AES-256, padded with zeros |
+
+On reception, every channel whose hash matches is tried and the right one is the key that decodes a valid `Data` message (as `perhapsDecode()` in `Router.cpp` does; two channels can share a hash byte). Messages of secondary channels arrive as `+RX1:` … `+RX3:` on serial. The web chat gets one tab per channel (`MediumFast`, `#electgpl`…): each tab shows only its channel's messages, a badge counts the unread ones, and whatever you type goes to the channel of the open tab. Commands (`/AT+...`) and system messages show in every tab. In `mesh_ble.html` the messages carry a `#name` tag, and you send to a group with `/AT+SEND1=...`. Channels are stored in flash at once and survive reboots and `AT&F`.
+
+The channel must be a **secondary** channel on the other nodes (index 1 or higher in the app, with the preset's default primary). If "electgpl" is the **primary** channel of those nodes, they use another frequency slot (`djb2("electgpl") % 52` = 25, 921.375 MHz in ANZ), and the modem only reaches them by moving there with `AT+FREQ` and leaving the public mesh.
+
 ### What is not implemented
 
 - Direct messages and PKI encryption (Meshtastic 2.5+ public-key DMs), hence `is_unmessagable`.
 - Routing ACKs for direct messages, traceroute, position, telemetry and the other port numbers (they are relayed but not decoded).
-- Secondary channels and custom keys: only the default primary channel with the `AQ==` key.
+- More than three secondary channels, and a primary channel other than the preset's default.
 - The phone app API (`ToRadio` / `FromRadio` over BLE or serial): this modem uses AT commands instead.
 
 ---
@@ -464,6 +491,10 @@ Changes take effect immediately. `AT+SAVE` stores the radio configuration in fla
 | `AT+RELAY=0\|1\|2\|3` | Rebroadcast: mute / client (default) / router / router late (see [Choosing a rebroadcast role](#choosing-a-rebroadcast-role)) |
 | `AT+PWR=22` | TX power in dBm (−9..22, default 22) |
 | `AT+SEND=text` | Text broadcast on the primary channel (≤ 232 bytes) |
+| `AT+SEND1=text` … `AT+SEND3=text` | Text on secondary channel 1..3 |
+| `AT+CH=n,name[,psk]` | Secondary channel n (1..3): name ≤ 11 characters, PSK in base64 as shown by the app. See [Secondary channels](#secondary-channels-groups) |
+| `AT+CH=n,` | Deletes secondary channel n |
+| `AT+CH?` | Primary and secondary channels with their hash (also listed by `ATI`) |
 | `AT+NI`, `AT+NODES` | Sends NodeInfo / list of heard nodes |
 | `AT+NI=1` | NodeInfo with `want_response`: nodes that hear it answer (`+HEARDBY`) |
 | `AT+RETRY=0..3`, `AT+RETRY?` | Retries of own texts without an echo (stored at once; 0 = off) |
@@ -483,7 +514,9 @@ Changes take effect immediately. `AT+SAVE` stores the radio configuration in fla
 
 | Line | Meaning |
 |---|---|
-| `+RX:!from,!to,rssi,snr,hops,text` | Text message received |
+| `+RX:!from,!to,rssi,snr,hops,text` | Text message received on the primary channel |
+| `+RX1:…` … `+RX3:…` | Same fields, message on secondary channel 1..3 |
+| `+CH:n,name,psk,HASH=xx` | Channel configuration (reply to `AT+CH?` and `AT+CH=`) |
 | `+NODE:!from,rssi,snr,short,long` | NodeInfo received |
 | `+TX:id` | Own message transmitted |
 | `+ECO:id,relay=XX,name,rssi,snr,hop_limit` | Another node relayed one of your messages (`hop_limit` = HOP−1: direct neighbor; lower: further away) |
