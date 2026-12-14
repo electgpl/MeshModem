@@ -27,6 +27,10 @@ Firmware for the **ESP32 LoRa Zero** (ELECTGPL): a LoRa node compatible with the
 
 Screenshots taken with simulated data (node names, messages and signals are examples).
 
+| Group tab (secondary channel `#electgpl`) |
+|---|
+| ![Group tab](docs/chat_group.png) |
+
 | Spectrum analyzer (`/spec`) |
 |---|
 | ![Spectrum analyzer](docs/spectrum.png) |
