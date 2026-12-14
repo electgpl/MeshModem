@@ -1,5 +1,5 @@
 /* ============================================================================
-   ELECTGPL — MeshModemSA v3.10  (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + spectrum analyzer + diagnostics)
+   ELECTGPL — MeshModemSA v3.12  (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + spectrum analyzer + diagnostics + channels)
    LoRa node compatible with the Meshtastic® network, with rebroadcasting (hops),
    web chat, AT commands and a LoRa spectrum analyzer on the same web server
    ----------------------------------------------------------------------------
@@ -139,6 +139,10 @@
      AT+RELAY=1              Rebroadcast: 0 mute, 1 client, 2 router, 3 router late
      AT+PWR=20               TX power in dBm (-9..22)
      AT+SEND=text            Text broadcast on the primary channel (<=232 bytes)
+     AT+SEND1=text..AT+SEND3=text  Text on secondary channel 1..3
+     AT+CH=n,name[,psk]      Secondary channel n (1..3): name <=11, PSK base64 (AQ== default,
+                             AA== unencrypted, 16-byte AES-128 or 32-byte AES-256; empty = primary key)
+     AT+CH=n,                Deletes channel n          AT+CH?  channels and hashes
      AT+NI                   Sends NodeInfo
      AT+NI=1                 NodeInfo asking for replies: who hears this node (+HEARDBY)
      AT+RETRY=0..3           Retransmissions of own texts without echo (stored; 0 = off)
@@ -164,6 +168,7 @@
 
    UNSOLICITED RESPONSES
      +RX:!from,!to,rssi,snr,hops,text         +NODE:!from,rssi,snr,short,long
+     +RX1:...+RX3:  same fields, message on secondary channel 1..3
      +TX:id     +ECO:id,relay=XX,name,rssi,snr,hop_limit     +ECO:id,0 (no relay heard)
      +RETX:id,k/N  retry k of N     +HEARDBY:!from,rssi,snr,short  NodeInfo addressed to this node
      +RAW:len,status,rssi,snr,hash[,!from,id,hop_limit/hop_start,next_hop,relay] (with AT+RAW=1)
@@ -270,7 +275,10 @@ const char HELP[] =
   "AT+HOP=0..7           max hops\r\n"
   "AT+RELAY=0|1|2|3      rebroadcast: mute / client / router / router late\r\n"
   "AT+PWR=-9..22         TX power in dBm\r\n"
-  "AT+SEND=text          text broadcast\r\n"
+  "AT+SEND=text          text broadcast (primary channel)\r\n"
+  "AT+SEND1..3=text      text on secondary channel 1..3\r\n"
+  "AT+CH=n,name[,psk]    secondary channel n (1..3), PSK base64; AT+CH=n, deletes\r\n"
+  "AT+CH?                channels with their hash\r\n"
   "AT+NI  AT+NODES       send NodeInfo / heard nodes\r\n"
   "AT+NI=1               NodeInfo asking for replies (who hears me)\r\n"
   "AT+RETRY=0..3  AT+RETRY?  retries of own texts without echo\r\n"
@@ -464,30 +472,33 @@ const uint8_t SBOX[256] = {
   0xe1,0xf8,0x98,0x11,0x69,0xd9,0x8e,0x94,0x9b,0x1e,0x87,0xe9,0xce,0x55,0x28,0xdf,
   0x8c,0xa1,0x89,0x0d,0xbf,0xe6,0x42,0x68,0x41,0x99,0x2d,0x0f,0xb0,0x54,0xbb,0x16
 };
-uint8_t rk[176];                                                     // 11 round keys
+uint8_t rk[240], aesNr = 10;                                         // round keys: 11 (AES-128) or 15 (AES-256)
 
 uint8_t xt(uint8_t x) { return (x << 1) ^ ((x >> 7) * 0x1B); }       // x*2 in GF(2^8)
 
-void aesKeyExpand(const uint8_t* key) {                              // FIPS-197 §5.2
-  memcpy(rk, key, 16);
-  for (int i = 16, rcon = 1; i < 176; i += 4) {
+void aesKeyExpand(const uint8_t* key, int klen) {                    // FIPS-197 §5.2; klen = 16 or 32 bytes
+  aesNr = klen == 32 ? 14 : 10;
+  int total = 16 * (aesNr + 1);
+  memcpy(rk, key, klen);
+  for (int i = klen, rcon = 1; i < total; i += 4) {
     uint8_t t[4]; memcpy(t, rk + i - 4, 4);
-    if (i % 16 == 0) {                                               // RotWord + SubWord + Rcon
+    if (i % klen == 0) {                                             // RotWord + SubWord + Rcon
       uint8_t u = t[0];
       t[0] = SBOX[t[1]] ^ rcon; t[1] = SBOX[t[2]]; t[2] = SBOX[t[3]]; t[3] = SBOX[u];
       rcon = xt(rcon);
-    }
-    for (int j = 0; j < 4; j++) rk[i + j] = rk[i + j - 16] ^ t[j];
+    } else if (klen == 32 && i % klen == 16)                         // AES-256: extra SubWord
+      for (int j = 0; j < 4; j++) t[j] = SBOX[t[j]];
+    for (int j = 0; j < 4; j++) rk[i + j] = rk[i + j - klen] ^ t[j];
   }
 }
 
 void aesBlock(uint8_t* s) {                                          // encrypts 16 bytes in place
   for (int j = 0; j < 16; j++) s[j] ^= rk[j];
-  for (int r = 1; r <= 10; r++) {
+  for (int r = 1; r <= aesNr; r++) {
     uint8_t t[16];
     for (int c = 0; c < 4; c++)                                      // SubBytes + ShiftRows
       for (int w = 0; w < 4; w++) t[4 * c + w] = SBOX[s[4 * ((c + w) & 3) + w]];
-    if (r < 10)
+    if (r < aesNr)
       for (int c = 0; c < 4; c++) {                                  // MixColumns
         uint8_t* a = t + 4 * c; uint8_t x = a[0] ^ a[1] ^ a[2] ^ a[3], a0 = a[0];
         a[0] ^= x ^ xt(a[0] ^ a[1]); a[1] ^= x ^ xt(a[1] ^ a[2]);
@@ -525,6 +536,112 @@ void derive() {
   // Slot = CAD (2 symbols + 0.5) + propagation, switching and MAC (7.6 ms): computeSlotTimeMsec()
   slotMs = 2.5f * (float)(1UL << p.sf) / p.bw + 7.6f;
 }
+
+// ======================= Secondary channels (Channels.cpp) =================
+// Meshtastic sends every channel on the primary's frequency slot; a secondary channel only
+// changes the name, the key and therefore the hash byte of the header. PSK as in the app
+// (base64): 1 byte = default key with the last byte + (n - 1) (AQ== default, AA== no
+// encryption), 2..16 bytes = AES-128 and 17..32 bytes = AES-256 (shorter keys padded with
+// zeros, as the official firmware does), empty = the primary's key.
+#define CH_MAX 3                                                     // secondary channels 1..3
+struct Chan { char name[12]; uint8_t plen, psk[32]; };              // as configured (NVS "chs2")
+struct ChanV1 { char name[12]; uint8_t plen, psk[16]; };            // v3.11 layout (NVS "chs"), migrated
+Chan chs[CH_MAX + 1];                                                // [0] unused: the primary is the preset
+uint8_t chKey[CH_MAX + 1][32], chKlen[CH_MAX + 1], chH[CH_MAX + 1];  // key (0/16/32 bytes), length, hash
+uint8_t rkKey[32], rkLen; bool rkOk;                                 // key currently expanded in rk[]
+
+void useKey(const uint8_t* k, int klen) {
+  if (!rkOk || rkLen != klen || memcmp(rkKey, k, klen)) { aesKeyExpand(k, klen); memcpy(rkKey, k, klen); rkLen = klen; rkOk = true; }
+}
+bool chOn(int c) { return c == 0 || (c <= CH_MAX && chs[c].name[0]); }
+const char* chName(int c) { return c ? chs[c].name : PRESETS[cfg.preset].name; }
+uint8_t chHashOf(int c) { return c ? chH[c] : chHash; }
+
+void chDerive(int c) {                                               // Channels::getKey() + hashFor()
+  Chan& x = chs[c];
+  memset(chKey[c], 0, 32); chKlen[c] = 16;
+  if (x.plen == 0) memcpy(chKey[c], PSK, 16);                        // empty: borrows the primary's key
+  else if (x.plen == 1) {
+    if (x.psk[0] == 0) chKlen[c] = 0;                                // index 0: encryption off
+    else { memcpy(chKey[c], PSK, 16); chKey[c][15] += x.psk[0] - 1; }
+  } else { memcpy(chKey[c], x.psk, x.plen); if (x.plen > 16) chKlen[c] = 32; }   // AES-128/256, zero padded
+  uint8_t h = 0;
+  for (const char* q = x.name; *q; q++) h ^= (uint8_t)*q;
+  for (int i = 0; i < chKlen[c]; i++) h ^= chKey[c][i];
+  chH[c] = h;
+}
+
+void chCrypt(int c, uint8_t* d, size_t n, uint32_t id, uint32_t from) {   // AES-CTR with the channel key
+  if (c == 0) useKey(PSK, 16);
+  else { if (!chKlen[c]) return; useKey(chKey[c], chKlen[c]); }
+  ctr(d, n, id, from);
+}
+
+const char B64[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+int b64dec(const char* t, uint8_t* out, int max) {                   // -1 = invalid or too long
+  uint32_t v = 0; int bits = 0, n = 0;
+  for (; *t && *t != '='; t++) {
+    const char* q = strchr(B64, *t); if (!q) return -1;
+    v = (v << 6) | (uint32_t)(q - B64); bits += 6;
+    if (bits >= 8) { bits -= 8; if (n >= max) return -1; out[n++] = (v >> bits) & 0xFF; }
+  }
+  return n;
+}
+String b64enc(const uint8_t* d, int n) {
+  String r; uint32_t v = 0; int bits = 0;
+  for (int i = 0; i < n; i++) { v = (v << 8) | d[i]; bits += 8; while (bits >= 6) { bits -= 6; r += B64[(v >> bits) & 63]; } }
+  if (bits) r += B64[(v << (6 - bits)) & 63];
+  while (r.length() % 4) r += '=';
+  return r;
+}
+
+void chLoad() {
+  memset(chs, 0, sizeof(chs));
+  if (nvs.getBytes("chs2", chs, sizeof(chs)) != sizeof(chs)) {
+    memset(chs, 0, sizeof(chs));
+    ChanV1 old[CH_MAX + 1];                                          // channels saved by v3.11
+    if (nvs.getBytes("chs", old, sizeof(old)) == sizeof(old))
+      for (int c = 1; c <= CH_MAX; c++) { memcpy(chs[c].name, old[c].name, 12); chs[c].plen = old[c].plen; memcpy(chs[c].psk, old[c].psk, 16); }
+  }
+  memset(&chs[0], 0, sizeof(Chan));
+  for (int c = 1; c <= CH_MAX; c++) { chs[c].name[11] = 0; if (chs[c].plen > 32) chs[c].plen = 0; chDerive(c); }
+}
+
+void chList() {
+  io.printf("+CH:0,%s,AQ==,HASH=%02X\r\n", chName(0), chHash);
+  for (int c = 1; c <= CH_MAX; c++)
+    if (chOn(c)) io.printf("+CH:%d,%s,%s,HASH=%02X\r\n", c, chs[c].name, b64enc(chs[c].psk, chs[c].plen).c_str(), chH[c]);
+}
+
+bool chSet(const String& a) {                                        // "n,name[,psk]"  /  "n," deletes
+  int c1 = a.indexOf(',');
+  if (c1 != 1 || a[0] < '1' || a[0] > '0' + CH_MAX) return false;
+  int c = a[0] - '0';
+  String rest = a.substring(2); int c2 = rest.indexOf(',');
+  String name = c2 >= 0 ? rest.substring(0, c2) : rest, psk = c2 >= 0 ? rest.substring(c2 + 1) : "";
+  name.trim(); psk.trim();
+  Chan x; memset(&x, 0, sizeof(x));
+  if (name.length()) {
+    if (name.length() > 11) { io.print("+CH:ERROR,name longer than 11 characters\r\n"); return false; }
+    uint8_t k[48]; int n = psk.length() ? b64dec(psk.c_str(), k, 48) : 0;
+    if (n < 0 || (psk.length() && n == 0)) { io.print("+CH:ERROR,PSK is not valid base64\r\n"); return false; }
+    if (n > 32) { io.print("+CH:ERROR,PSK longer than 32 bytes\r\n"); return false; }
+    memcpy(x.name, name.c_str(), name.length()); x.plen = (uint8_t)n; memcpy(x.psk, k, n);
+  }
+  chs[c] = x; chDerive(c);
+  nvs.putBytes("chs2", chs, sizeof(chs));
+  if (name.length()) io.printf("+CH:%d,%s,%s,HASH=%02X\r\n", c, x.name, b64enc(x.psk, x.plen).c_str(), chH[c]);
+  return true;
+}
+
+String jStr(const char* s, size_t n);
+String chArr() {                                                     // [{"i":1,"n":"electgpl"},...]
+  String r = "[";
+  for (int c = 1; c <= CH_MAX; c++)
+    if (chOn(c)) r += String(r.length() > 1 ? "," : "") + "{\"i\":" + String(c) + ",\"n\":" + jStr(chs[c].name, strlen(chs[c].name)) + "}";
+  return r + "]";
+}
+String chJson(int c) { return c ? ",\"ch\":" + String(c) + ",\"chn\":" + jStr(chs[c].name, strlen(chs[c].name)) : String(""); }
 
 // ======================= RadioLib 7.x / 8.x compatibility ==================
 // RadioLib 8 changed the API: begin() takes a ConfigLoRa_t, and frequency and bandwidth
@@ -592,6 +709,16 @@ bool pbNext(const uint8_t* b, size_t L, size_t& i, uint32_t& f, uint32_t& v, con
     case 1: if (i + 8 > L) return false; i += 8; return true;
     default: return false;
   }
+}
+
+bool pbData(const uint8_t* d, size_t L, uint32_t& port, const uint8_t*& pl, size_t& pn) {   // Data: portnum + payload
+  uint32_t f, v; const uint8_t* s; size_t i = 0;
+  port = 0; pl = nullptr; pn = 0;
+  while (i < L) {
+    if (!pbNext(d, L, i, f, v, s)) return false;
+    if (f == 1 && !s) port = v; else if (f == 2 && s) { pl = s; pn = v; }
+  }
+  return pl != nullptr;
 }
 
 // ======================= Battery (MAX17048): inactive on the Zero (HAS_BATT 0)
@@ -705,7 +832,7 @@ bool txRaw(uint8_t* pkt, size_t n) {                                 // CAD + tr
   return e == RADIOLIB_ERR_NONE;
 }
 
-bool sendData(uint8_t port, const uint8_t* pl, size_t len, bool wantResp) {
+bool sendData(uint8_t port, const uint8_t* pl, size_t len, bool wantResp, int ch) {   // ch: 0 primary, 1..CH_MAX
   uint8_t pkt[256]; uint32_t to = 0xFFFFFFFF, id = esp_random() | 1;
   uint8_t* d = pkt + 16; size_t k = 0;
   d[k++] = 0x08; d[k++] = port;                                     // Data.portnum (field 1, varint)
@@ -716,8 +843,8 @@ bool sendData(uint8_t port, const uint8_t* pl, size_t len, bool wantResp) {
   bool retry = port == PORT_TEXT && retryMax > 0;                    // only texts are retried, as in the app
   memcpy(pkt, &to, 4); memcpy(pkt + 4, &cfg.node, 4); memcpy(pkt + 8, &id, 4);
   pkt[12] = (cfg.hop << 5) | (retry ? 0x08 : 0) | cfg.hop;          // hop_start | want_ack | hop_limit
-  pkt[13] = chHash; pkt[14] = 0; pkt[15] = cfg.node & 0xFF;         // channel hash, next_hop, relay_node
-  ctr(d, k, id, cfg.node);
+  pkt[13] = chHashOf(ch); pkt[14] = 0; pkt[15] = cfg.node & 0xFF;  // channel hash, next_hop, relay_node
+  chCrypt(ch, d, k, id, cfg.node);
   seen[seenIdx++ & 31] = ((uint64_t)cfg.node << 32) | id;           // ignore the repeaters' echoes
   bool ok = txRaw(pkt, 16 + k);
   if (ok) {
@@ -766,7 +893,7 @@ bool sendNodeInfoReq(bool want) {                                   // protobuf 
   const uint8_t ROLE[] = {1, 0, 2, 11};                              // CLIENT_MUTE, CLIENT, ROUTER, ROUTER_LATE
   if (ROLE[cfg.relay]) { u[n++] = 0x38; u[n++] = ROLE[cfg.relay]; }  // role (field 7; CLIENT = 0 is omitted)
   u[n++] = 0x48; u[n++] = 0x01;                                      // is_unmessagable = true: no DMs
-  return sendData(PORT_NODEINFO, u, n, want);
+  return sendData(PORT_NODEINFO, u, n, want, 0);             // NodeInfo: primary channel only
 }
 
 bool sendNodeInfo() { return sendNodeInfoReq(false); }
@@ -864,24 +991,30 @@ void receive() {
   // Rebroadcast: like NextHopRouter::perhapsRebroadcast(). Applies to any channel (no decryption needed)
   if (cfg.relay && to != cfg.node && hl > 0 && id && (p[14] == 0 || p[14] == (cfg.node & 0xFF)))
     scheduleRelay(p, n, snr, from, id);
-  if (p[13] != chHash) { dg.rxForeign++; return; }                   // other channel: only rebroadcast
-  if (n < 20) return;
-  uint8_t* d = p + 16; size_t L = n - 16; ctr(d, L, id, from);
-  uint32_t port = 0, f, v; const uint8_t *s, *pl = nullptr; size_t pn = 0, i = 0;
-  while (i < L) {
-    if (!pbNext(d, L, i, f, v, s)) return;                          // different PSK or corrupt frame
-    if (f == 1 && !s) port = v; else if (f == 2 && s) { pl = s; pn = v; }
+  // Channel: every configured channel whose hash matches is tried (perhapsDecode() in Router.cpp);
+  // the right key is the one that decodes as a valid Data message.
+  uint8_t dbuf[256]; size_t L = n - 16;
+  uint32_t port = 0, f, v; const uint8_t *s, *pl = nullptr; size_t pn = 0;
+  int ch = -1; bool hit = false;
+  for (int c = 0; c <= CH_MAX && ch < 0; c++) {
+    if (!chOn(c) || p[13] != chHashOf(c)) continue;
+    hit = true;
+    if (n < 20) break;
+    memcpy(dbuf, p + 16, L); chCrypt(c, dbuf, L, id, from);
+    if (pbData(dbuf, L, port, pl, pn)) ch = c;
   }
-  if (!pl) return;
+  if (!hit) { dg.rxForeign++; return; }                              // other channel: only rebroadcast
+  if (ch < 0) return;                                                // different PSK or corrupt frame
   NodeE* ne = nodeGet(from); ne->rssi = rssi; ne->snr = snr; ne->seen = millis() | 1;
   String meta = "\"from\":\"" + hexId(from) + "\",\"rssi\":" + String(rssi, 0) + ",\"snr\":" + String(snr, 1);
   if (port == PORT_TEXT) {
     unread++; tMsgLed = millis() | 1;                                // green LED
-    io.printf("+RX:!%08x,!%08x,%.0f,%.1f,%d,", (unsigned)from, (unsigned)to, rssi, snr, hops);
+    if (ch) io.printf("+RX%d:", ch); else io.print("+RX:");         // +RX1: ... = secondary channel 1
+    io.printf("!%08x,!%08x,%.0f,%.1f,%d,", (unsigned)from, (unsigned)to, rssi, snr, hops);
     io.write(pl, pn); io.print("\r\n");
     char rb[3]; snprintf(rb, sizeof(rb), "%02X", p[15]);             // relay_node: last byte of who delivered it
     logEv("\"t\":\"rx\"," + meta + ",\"to\":\"" + hexId(to) + "\",\"hops\":" + String(hops) + ",\"rb\":\"" + rb + "\"" +
-           ",\"sn\":" + jStr(ne->sn) + ",\"txt\":" + jStr((const char*)pl, pn));
+           ",\"sn\":" + jStr(ne->sn) + chJson(ch) + ",\"txt\":" + jStr((const char*)pl, pn));
   } else if (port == PORT_NODEINFO) {
     size_t j = 0;
     while (j < pn && pbNext(pl, pn, j, f, v, s)) {
@@ -1331,6 +1464,7 @@ void info() {
   io.printf("+BAND:%.3f,%.3f\r\n+FREQ:%.4f,%s,SLOT=%u/%u\r\n", cfg.f0, cfg.f1, freq,
             cfg.fov > 0 ? "MANUAL" : "AUTO", (unsigned)slot + 1, (unsigned)nCh);
   io.printf("+HOP:%u\r\n+PWR:%d\r\n+RETRY:%u\r\n+RAW:%d\r\n", cfg.hop, cfg.pwr, retryMax, rawMode);
+  chList();
   battStatus();
   io.printf("+RELAY:%s,RELAYED=%lu,CANCELED=%lu,DEFERRED=%lu,DROPPED=%lu,SLOT=%.1fms\r\n", RELAY_NAME[cfg.relay],
             (unsigned long)stRelayed, (unsigned long)stCanceled, (unsigned long)stDeferred, (unsigned long)stDropped, slotMs);
@@ -1393,7 +1527,7 @@ void at(String s) {
   int eq = s.indexOf('='); String a = eq >= 0 ? s.substring(eq + 1) : ""; a.trim();
   bool ok = true;
 
-  if (specOn && (u.startsWith("AT+SEND=") || u.startsWith("AT+NI"))) {   // analyzer active: no transmission
+  if (specOn && (u.startsWith("AT+SEND") || u.startsWith("AT+NI"))) {    // analyzer active: no transmission
     io.print("+SPEC:ACTIVE,mesh suspended (AT+SPEC=0 to return)\r\nERROR\r\n");
     return;
   }
@@ -1401,10 +1535,17 @@ void at(String s) {
   if (u == "AT") {}
   else if (u == "AT+HELP" || u == "AT+HELP?") io.print(HELP);
   else if (u == "ATI" || u == "AT+INFO?") info();
-  else if (u.startsWith("AT+SEND=")) {
-    ok = a.length() > 0 && sendData(PORT_TEXT, (const uint8_t*)a.c_str(), a.length(), false);
-    if (ok) logEv("\"t\":\"tx\",\"id\":\"" + String(lastTxId, HEX) + "\",\"sn\":" + jStr(cfg.sn) + ",\"txt\":" + jStr(a.c_str()));
+  else if (u.startsWith("AT+SEND=") || (u.length() > 8 && u.startsWith("AT+SEND") && u[8] == '=' && u[7] >= '1' && u[7] <= '0' + CH_MAX)) {
+    int c = u[7] == '=' ? 0 : u[7] - '0';                            // AT+SEND1= ... AT+SEND3=: secondary channel
+    if (!chOn(c)) { io.printf("+CH:ERROR,channel %d not configured\r\n", c); ok = false; }
+    else {
+      ok = a.length() > 0 && sendData(PORT_TEXT, (const uint8_t*)a.c_str(), a.length(), false, c);
+      if (ok) logEv("\"t\":\"tx\",\"id\":\"" + String(lastTxId, HEX) + "\",\"sn\":" + jStr(cfg.sn) + chJson(c) +
+                    ",\"txt\":" + jStr(a.c_str()));
+    }
   }
+  else if (u == "AT+CH?" || u == "AT+CH") chList();
+  else if (u.startsWith("AT+CH=")) ok = chSet(a);
   else if (u == "AT+NI" || u == "AT+NI=0") ok = sendNodeInfo();
   else if (u == "AT+NI=1") ok = sendNodeInfoReq(true);
   else if (u == "AT+RETRY?") io.printf("+RETRY:%u\r\n", retryMax);
@@ -1568,7 +1709,11 @@ header h1{font-size:1.05rem;margin:0;margin-right:auto}
 .dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:var(--acc);margin-right:6px;vertical-align:1px}
 .dot.off{background:var(--warn)}
 .body{display:grid;grid-template-columns:1fr 300px;min-height:0}
-.chat{display:grid;grid-template-rows:1fr auto;min-height:0;border-right:1px solid var(--line)}
+.chat{display:grid;grid-template-rows:auto 1fr auto;min-height:0;border-right:1px solid var(--line)}
+.tabs{display:flex;gap:4px;padding:6px 10px 0;background:var(--card);border-bottom:1px solid var(--line);overflow-x:auto}
+.tabs button{flex:none;background:transparent;color:var(--ink);border:1px solid var(--line);border-bottom:0;border-radius:8px 8px 0 0;padding:7px 14px;font:600 14px var(--mono)}
+.tabs button.on{background:var(--log);color:var(--acc)}
+.tabs i{font-style:normal;background:var(--acc);color:#0d1322;border-radius:9px;padding:0 6px;margin-left:6px;font-size:12px}
 #log{overflow-y:auto;padding:12px 16px;background:var(--log);font:14px/1.55 var(--mono);word-wrap:break-word}
 .l{white-space:pre-wrap}
 .t{color:var(--sys)}
@@ -1605,6 +1750,7 @@ button:focus-visible,input:focus-visible,select:focus-visible{outline:3px solid 
 <span class="pill" id="p-me">—</span><span class="pill" id="p-rf">—</span><span class="pill" id="p-rly">—</span><span class="pill" id="p-bat" hidden>—</span><span class="pill" id="p-ble" hidden>—</span><span class="pill" id="p-net"><span class="dot"></span>—</span><a class="pill" href="/spec" style="text-decoration:none;color:var(--acc)">Spectrum</a></header>
 <div class="body">
 <section class="chat">
+<div class="tabs" id="tabs" role="tablist" aria-label="Channels"></div>
 <div id="log" aria-live="polite"></div>
 <form class="in" id="f-in" autocomplete="off">
 <input id="msg" maxlength="232" placeholder="Message to the channel, or /AT+... for a command">
@@ -1640,26 +1786,36 @@ function hue(s){let h=0;for(const c of s)h=(h*31+c.charCodeAt(0))%360;return h}
 function hhmm(ts,up){if(!ts&&up!==undefined){const h=Math.floor(up/3600),m=Math.floor(up/60)%60;return '+'+h+'h'+String(m).padStart(2,'0')}
 const d=ts?new Date(ts*1000):new Date(),n=new Date(),hm=d.toTimeString().slice(0,5);
 return d.toDateString()===n.toDateString()?hm:String(d.getDate()).padStart(2,'0')+'/'+String(d.getMonth()+1).padStart(2,'0')+' '+hm}
-function line(parts){const log=$('log'),stick=log.scrollTop+log.clientHeight>=log.scrollHeight-30;
-const div=document.createElement('div');div.className='l';
+let cur='0';try{cur=localStorage.getItem('mmch')||'0'}catch(e){}
+const unread={};
+function line(parts,c){c=c||'*';const log=$('log'),stick=log.scrollTop+log.clientHeight>=log.scrollHeight-30;
+const div=document.createElement('div');div.className='l';div.dataset.c=c;div.hidden=!(c==='*'||c===cur);
 for(const [txt,cls,style] of parts){const sp=document.createElement('span');sp.textContent=txt;if(cls)sp.className=cls;if(style)sp.style.cssText=style;div.appendChild(sp)}
 log.appendChild(div);while(log.children.length>500)log.removeChild(log.firstChild);if(stick)log.scrollTop=log.scrollHeight;return div}
 const txEl={};
+function tabs(){const b=$('tabs'),l=(info&&info.chs)||[];b.hidden=!l.length;
+const all=[{i:0,n:info?info.pname:'Primary'}].concat(l);if(!all.some(x=>String(x.i)===cur))show('0');
+b.innerHTML='';all.forEach(x=>{const k=String(x.i),t=document.createElement('button');t.type='button';t.id='tb'+k;t.setAttribute('role','tab');
+t.setAttribute('aria-selected',k===cur);if(k===cur)t.className='on';t.textContent=(x.i?'#':'')+x.n;
+if(unread[k]){const n=document.createElement('i');n.textContent=unread[k];t.appendChild(n)}t.onclick=()=>show(k);b.appendChild(t)});
+const a=all.find(x=>String(x.i)===cur);$('msg').placeholder='Message to '+(a&&a.i?'#'+a.n:'the channel')+', or /AT+... for a command'}
+function show(k){cur=k;try{localStorage.setItem('mmch',k)}catch(e){}unread[k]=0;const log=$('log');
+for(const d of log.children)d.hidden=!(d.dataset.c==='*'||d.dataset.c===k);log.scrollTop=log.scrollHeight;if(info)tabs()}
 function rbName(rb){rb=rb.toLowerCase();for(const k in names)if(k.endsWith(rb))return names[k];return rb}
 function nick(id,sn){const n=sn||names[id]||id;return['<'+n+'>','n','color:hsl('+hue(id)+' 60% 50%)']}
 function addEv(e,hist){const t=['['+hhmm(e.ts,e.up)+'] ','t'];
 if(e.t==='rx'){if(e.sn)names[e.from]=e.sn;
 const via=e.hops===0?', direct':(e.rb&&e.rb!=='00'?', via '+rbName(e.rb):'');
 const meta=e.rssi+' dBm, '+e.snr+' dB'+(e.hops>=0?', '+e.hops+(e.hops===1?' hop':' hops'):'')+via+(e.to!=='!ffffffff'?', to '+e.to:'');
-line([t,nick(e.from,e.sn),[' '+e.txt],[meta,'m']])}
-else if(e.t==='tx'){const d=line([t,['<'+e.sn+'>','n me'],[' '+e.txt],[hist?'':'waiting for echo…','m eco']]);
+const c=String(e.ch||0);line([t,nick(e.from,e.sn),[' '+e.txt],[meta,'m']],c);if(!hist&&c!==cur&&$('tb'+c)){unread[c]=(unread[c]||0)+1;tabs()}}
+else if(e.t==='tx'){const d=line([t,['<'+e.sn+'>','n me'],[' '+e.txt],[hist?'':'waiting for echo…','m eco']],String(e.ch||0));
 if(e.id&&!hist)txEl[e.id]={sp:d.lastChild,who:[]}}
 else if(e.t==='retx'){const x=txEl[e.id];if(x&&!x.who.length)x.sp.textContent='no echo yet, retry '+e.k+'/'+e.of+'…'}
 else if(e.t==='noeco'){const x=txEl[e.id];if(x&&!x.who.length){x.sp.textContent='✗ no relay heard'+(e.k>1?' after '+e.k+' attempts':'');x.sp.style.color='var(--warn)'}}
 else if(e.t==='eco'){const x=txEl[e.id];const w=(e.rb==='00'?'a node with firmware older than 2.6':(e.sn||e.rb))+(info&&e.hl<info.hop-1?' (2nd hop)':'');
 if(x){if(x.who.includes(w))return;x.who.push(w);x.sp.textContent='✓ relayed by '+x.who.length+': '+x.who.join(', ');x.sp.style.color='var(--acc)'}
 else line([t,['-- echo of your message '+e.id+' relayed by '+w,'s']])}
-else if(e.t==='node'){if(e.sn)names[e.from]=e.sn;line([t,['*** '+(e.sn||e.from)+' ('+(e.ln||'no name')+') '+e.from+' announced itself, '+e.rssi+' dBm','s']])}
+else if(e.t==='node'){if(e.sn)names[e.from]=e.sn;line([t,['*** '+(e.sn||e.from)+' ('+(e.ln||'no name')+') '+e.from+' announced itself, '+e.rssi+' dBm','s']],'0')}
 else line([t,['-- '+e.txt,'s']])}
 async function poll(){try{const j=await(await fetch('/api/ev?since='+since+'&seen='+(document.visibilityState==='visible'?1:0),{cache:'no-store'})).json();
 if(j.next<since){since=0;line([['['+hhmm(0)+'] ','t'],['-- The modem rebooted; the message log is still stored','s','color:var(--warn)']]);setTimeout(poll,300);return}
@@ -1670,7 +1826,7 @@ async function api(cmd){const r=await fetch('/api/at',{method:'POST',body:new UR
 function ago(s){return s<60?s+' s ago':s<3600?Math.round(s/60)+' min ago':Math.round(s/3600)+' h ago'}
 async function loadInfo(fill){try{info=await(await fetch('/api/info',{cache:'no-store'})).json()}catch(e){return}
 myId=info.node;$('p-me').innerHTML='<b></b> '+info.node;$('p-me').firstChild.textContent=info.sn;
-$('p-rf').innerHTML='<b>'+info.pname+'</b> '+info.freq.toFixed(3)+' MHz, '+info.hop+' hops';
+$('p-rf').innerHTML='<b>'+info.pname+'</b> '+info.freq.toFixed(3)+' MHz, '+info.hop+' hops';tabs();
 $('p-rly').innerHTML='<b>'+['Mute','Client','Router','Router late'][info.relay]+'</b> '+info.rly+' relayed, '+(info.relay===3?info.rld+' deferred':info.rlc+' canceled');
 const pq=$('p-ble');pq.hidden=!info.ble;pq.innerHTML='<b>BLE</b> '+(info.ble===2?'connected':'waiting');
 const pb=$('p-bat');pb.hidden=!info.batt;
@@ -1711,9 +1867,9 @@ $('msg').oninput=()=>$('cnt').textContent=new TextEncoder().encode($('msg').valu
 $('f-in').onsubmit=async e=>{e.preventDefault();const v=$('msg').value.trim();if(!v)return;
 const b=$('b-send');b.disabled=true;
 if(v[0]==='/'){const cmd=v.slice(1);const r=await api(cmd);line([['['+hhmm(0)+'] ','t'],['> '+cmd,'s']]);
-r.trim().split(/\r?\n/).forEach(x=>line([['        ','t'],[x,'s']]));loadInfo(/^AT\+(NAME|NODE|PRESET|BAND|FREQ|HOP|PWR)|^AT&F/i.test(cmd))}
+r.trim().split(/\r?\n/).forEach(x=>line([['        ','t'],[x,'s']]));loadInfo(/^AT\+(NAME|NODE|PRESET|BAND|FREQ|HOP|PWR|CH)|^AT&F/i.test(cmd))}
 else if(new TextEncoder().encode(v).length>232)line([['['+hhmm(0)+'] ','t'],['-- The message exceeds 232 bytes','s','color:var(--warn)']]);
-else{const r=await api('AT+SEND='+v);if(!/OK\s*$/.test(r))line([['['+hhmm(0)+'] ','t'],['-- Could not transmit','s','color:var(--warn)']])}
+else{const r=await api('AT+SEND'+(cur!=='0'?cur:'')+'='+v);if(!/OK\s*$/.test(r))line([['['+hhmm(0)+'] ','t'],['-- Could not transmit','s','color:var(--warn)']])}
 $('msg').value='';$('cnt').textContent='0';b.disabled=false;$('msg').focus()};
 $('b-clr').onclick=async()=>{if(!confirm('Erase the whole message log stored in the modem?'))return;await run('AT+LOGCLR');$('log').textContent=''};
 async function loadLog(){try{const j=await(await fetch('/api/log?n=300',{cache:'no-store'})).json();
@@ -1984,7 +2140,7 @@ void hInfo() {                                                       // GET /api
              ",\"f1\":" + String(cfg.f1, 3) + ",\"fov\":" + String(cfg.fov, 4) + ",\"freq\":" + String(freq, 4) +
              ",\"slot\":" + String(slot + 1) + ",\"nch\":" + String(nCh) + ",\"hash\":" + String(chHash) +
              ",\"hop\":" + String(cfg.hop) + ",\"pwr\":" + String(cfg.pwr) + ",\"relay\":" + String(cfg.relay) +
-             ",\"rly\":" + String(stRelayed) + ",\"rlc\":" + String(stCanceled) + ",\"rld\":" + String(stDeferred) + ",\"slotms\":" + String(slotMs, 1) +
+             ",\"rly\":" + String(stRelayed) + ",\"rlc\":" + String(stCanceled) + ",\"rld\":" + String(stDeferred) + ",\"chs\":" + chArr() + ",\"slotms\":" + String(slotMs, 1) +
              ",\"ssid\":" + jStr(apMode ? ("own network " + WiFi.softAPSSID()).c_str() : wSsid.c_str()) +
              ",\"ip\":\"" + (apMode ? WiFi.softAPIP() : WiFi.localIP()).toString() +
              "\",\"wrssi\":" + String(wifiUp ? WiFi.RSSI() : 0) + ",\"up\":" + String(millis() / 1000) +
@@ -2109,6 +2265,7 @@ void setup() {
   wSsid = nvs.getString("ssid", ""); wPass = nvs.getString("pass", "");
   wifiMode = nvs.getUChar("wmode", 0); if (wifiMode > 2) wifiMode = 0;
   retryMax = nvs.getUChar("retry", RETRY_DEF); if (retryMax > 3) retryMax = RETRY_DEF;
+  chLoad();
   diagReset();
   apPass = nvs.getString("appass", AP_PASS);
   setenv("TZ", TZ_STR, 1); tzset();                                  // local time even without NTP
@@ -2121,7 +2278,7 @@ void setup() {
   if (HAS_LEDS) { pinMode(PIN_LED_RED, OUTPUT); pinMode(PIN_LED_GREEN, OUTPUT); }
   if (PIN_PGOOD >= 0) pinMode(PIN_PGOOD, INPUT_PULLUP);              // /PGOOD is open-drain
 
-  aesKeyExpand(PSK);
+  useKey(PSK, 16);
   derive();
   spiLora.begin(PIN_SCK, PIN_MISO, PIN_MOSI, PIN_CS);
   const Preset& p = PRESETS[cfg.preset];
@@ -2146,7 +2303,7 @@ void setup() {
   server.on("/setup", HTTP_GET, hSetup);
   server.onNotFound(hNotFound);
 
-  io.printf("\r\n+READY:MeshModemSA v3.10 (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + SA + diagnostics),RADIO=%d,BOOT=%s  (AT+HELP = commands)\r\n", e, resetReason());
+  io.printf("\r\n+READY:MeshModemSA v3.12 (Mesh_Modem_Web_v3_TCXO_BLE v3.7 + SA + diagnostics + channels),RADIO=%d,BOOT=%s  (AT+HELP = commands)\r\n", e, resetReason());
   bleOn = nvs.getUChar("ble", BLE_ENABLE); blePin = nvs.getULong("blepin", BLE_PIN);
   if (bleOn) bleInit();
   wifiStart();
